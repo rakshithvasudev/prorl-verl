@@ -1,0 +1,127 @@
+hydra:
+  searchpath:
+    - file://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  # Multi-domain training datasets (136K total examples - Appendix D)
+  train_files: ["~/data/prorl/math/deepscaler-40k.parquet", "~/data/prorl/code/eurus-24k.parquet", "~/data/prorl/stem/scp-25k.parquet", "~/data/prorl/logic/reasoning-gym-37k.parquet", "~/data/prorl/instruct/llama-nemotron-10k.parquet"]
+  val_files: ["~/data/prorl/math/aime-2024.parquet", "~/data/prorl/code/codeforces.parquet", "~/data/prorl/stem/gpqa-diamond.parquet", "~/data/prorl/logic/graph-color.parquet", "~/data/prorl/instruct/ifeval.parquet"]
+  prompt_key: prompt
+  reward_fn_key: data_source
+  max_prompt_length: 2048
+  max_response_length: 8096  # Exact paper value (not 8192), scaled to 16384 in Run 8
+  train_batch_size: 256
+  gen_batch_size: 768  # 3x train batch size for better sampling
+  truncation: 'left'
+  trust_remote_code: True
+  # DAPO dynamic sampling (filter prompts with accuracy 0 or 1)
+  filter_accuracy: True
+  accuracy_lower_bound: 0.001  # Slightly above 0 to avoid no-signal prompts
+  accuracy_upper_bound: 0.999  # Slightly below 1 to avoid trivial prompts
+  historical_tracking: True  # Track prompt performance over time
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: True  # ProRL uses KL regularization
+  kl_ctrl:
+    kl_coef: 0.001
+  # DAPO components for dynamic sampling (group-based)
+  filter_groups:
+    enable: True
+    metric: acc
+    max_num_gen_batches: 10
+  # ProRL-specific settings
+  prolonged_training:
+    enable: True
+    ref_reset_freq: 500  # Reset reference policy every 500 steps
+    validation_freq: 50   # Validate every 50 steps
+    context_window_schedule:
+      initial: 8096
+      final: 16384
+      switch_at_step: 1800  # Switch to 16k in final ~200 steps
+    rollout_schedule:
+      initial_n: 16
+      max_n: 32
+      increase_at_step: 1000
+
+actor_rollout_ref:
+  model:
+    path: ~/models/deepseek-r1-distill-qwen-1.5b  # Base model as per paper
+    enable_gradient_checkpointing: True
+    trust_remote_code: True
+  
+  actor:
+    strategy: fsdp
+    # DAPO decoupled clipping
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.4  # Higher for exploration (ProRL)
+    clip_ratio_c: 3.0
+    # KL regularization (ProRL)
+    use_kl_loss: True
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+    # Training settings
+    ppo_mini_batch_size: 64
+    ppo_micro_batch_size_per_gpu: 4
+    ppo_epochs: 1
+    loss_agg_mode: "token-mean"  # DAPO token-level loss
+    entropy_coeff: 0.0
+    # Optimizer
+    optim:
+      optimizer: adamw
+      lr: 2e-6  # ProRL learning rate
+      lr_warmup_steps: 10
+      weight_decay: 0.1
+      clip_grad: 1.0
+    # Memory optimizations
+    fsdp_config:
+      param_offload: True
+      optimizer_offload: True
+    # ProRL-specific
+    prolonged_training:
+      enable_ref_reset: True
+      reset_optimizer_on_ref_reset: True
+      
+  ref:
+    strategy: ${actor_rollout_ref.actor.strategy}
+    use_torch_compile: False
+    fsdp_config:
+      param_offload: True
+      optimizer_offload: False
+    
+  rollout:
+    name: vllm
+    temperature: 1.2  # High temperature for exploration (ProRL)
+    top_k: -1
+    top_p: 0.95
+    n: 16  # Will be increased during training
+    response_length: ${data.max_response_length}
+    gpu_memory_utilization: 0.4
+    tensor_model_parallel_size: 1
+    max_num_batched_tokens: 8192
+    disable_log_stats: True
+    # Validation settings
+    val_kwargs:
+      temperature: 0.6
+      top_p: 0.95
+      n: 16
+
+trainer:
+  project_name: 'verl-prolonged-grpo'
+  experiment_name: 'prorl-qwen-1.5b'
+  logger: ['console', 'wandb']
+  n_gpus_per_node: 8
+  nnodes: 4  # 4x8 H100 nodes like in paper
+  total_epochs: 2000  # Prolonged training
+  save_freq: 100
+  test_freq: 50
+  # ProRL validation monitoring
+  prolonged_validation:
+    enable: True
+    blend_datasets: True  # Use validation blend for monitoring
+    early_stopping_patience: 200  # Steps without improvement
+    ref_reset_on_plateau: True 
